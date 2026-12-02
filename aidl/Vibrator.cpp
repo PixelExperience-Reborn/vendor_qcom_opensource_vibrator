@@ -515,6 +515,8 @@ Vibrator::~Vibrator() {
         close(pipefd[1]);
 }
 
+static std::vector<CompositePrimitive> driverPrimitives();
+
 ndk::ScopedAStatus Vibrator::getCapabilities(int32_t* _aidl_return) {
     *_aidl_return = IVibrator::CAP_ON_CALLBACK;
 
@@ -527,7 +529,8 @@ ndk::ScopedAStatus Vibrator::getCapabilities(int32_t* _aidl_return) {
         *_aidl_return |= IVibrator::CAP_AMPLITUDE_CONTROL;
     if (ff.mSupportEffects) {
        *_aidl_return |= IVibrator::CAP_PERFORM_CALLBACK;
-        if (access("/sys/class/qcom-haptics/primitive_duration", F_OK) == 0) {
+        if (access("/sys/class/qcom-haptics/primitive_duration", F_OK) == 0 &&
+            !driverPrimitives().empty()) {
             *_aidl_return |= IVibrator::CAP_COMPOSE_EFFECTS;
         }
     }
@@ -690,14 +693,47 @@ ndk::ScopedAStatus Vibrator::getCompositionSizeMax(int32_t* maxSize) {
     return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Vibrator::getSupportedPrimitives(std::vector<CompositePrimitive>* supported) {
-    *supported =  {
-        CompositePrimitive::NOOP,   CompositePrimitive::CLICK,
-        CompositePrimitive::THUD,   CompositePrimitive::SPIN,
-        CompositePrimitive::QUICK_RISE, CompositePrimitive::SLOW_RISE,
-        CompositePrimitive::QUICK_FALL, CompositePrimitive::LIGHT_TICK,
-        CompositePrimitive::LOW_TICK,
+static int getPrimitiveDurationFromSysfs(uint32_t primitive_id, int32_t* durationMs);
+
+/*
+ * The primitives the haptics driver can play. The list used to be fixed, but a
+ * driver without a primitive table (the Xiaomi qcom-hv-haptics of mondrian
+ * answers "Primitive id specified is incorrect" and EINVAL to every id) cannot
+ * play any of them: Android then picked a primitive for the keyboard and the
+ * system feedback and the vibration failed, instead of falling back to the
+ * predefined effects and the waveforms the driver does play. Ask the driver
+ * for the duration of each primitive; with the effect stream every primitive
+ * is played by the HAL and the list stays as it was.
+ */
+static std::vector<CompositePrimitive> driverPrimitives() {
+    static const CompositePrimitive all[] = {
+        CompositePrimitive::CLICK,      CompositePrimitive::THUD,
+        CompositePrimitive::SPIN,       CompositePrimitive::QUICK_RISE,
+        CompositePrimitive::SLOW_RISE,  CompositePrimitive::QUICK_FALL,
+        CompositePrimitive::LIGHT_TICK, CompositePrimitive::LOW_TICK,
     };
+    std::vector<CompositePrimitive> played;
+
+    for (CompositePrimitive primitive : all) {
+#ifdef USE_EFFECT_STREAM
+        played.push_back(primitive);
+#else
+        int32_t durationMs = 0;
+        if (getPrimitiveDurationFromSysfs(static_cast<uint32_t>(primitive), &durationMs) == 0)
+            played.push_back(primitive);
+#endif
+    }
+
+    if (played.empty())
+        ALOGW("The haptics driver plays no primitive, none is reported");
+    else
+        played.insert(played.begin(), CompositePrimitive::NOOP);
+
+    return played;
+}
+
+ndk::ScopedAStatus Vibrator::getSupportedPrimitives(std::vector<CompositePrimitive>* supported) {
+    *supported = driverPrimitives();
     return ndk::ScopedAStatus::ok();
 }
 
